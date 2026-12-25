@@ -1,0 +1,96 @@
+diff --git a/scripts/flux-entrypoint.sh b/scripts/flux-entrypoint.sh
+index 5c25613..15a0478 100644
+--- a/scripts/flux-entrypoint.sh
++++ b/scripts/flux-entrypoint.sh
+@@ -139,6 +139,7 @@ start_generation() {
+   # REST API on and an admin password, which is what everything else here depends
+   # on. Done per generation rather than once, so a server that somehow lost its
+   # settings gets them back on the next restart instead of staying unreachable.
++  flux_wine_layout
+   flux_seed_ini_if_missing
+   resolve_admin_password
+ 
+diff --git a/scripts/flux-lib.sh b/scripts/flux-lib.sh
+index eb281ad..f249457 100644
+--- a/scripts/flux-lib.sh
++++ b/scripts/flux-lib.sh
+@@ -32,6 +32,14 @@ FLUX_OLD_GUARD_LOG="${FLUX_OLD_GUARD_LOG:-/palworld/Pal/Saved/flux-guard.log}"
+ FLUX_INIT_PIDFILE="${FLUX_INIT_PIDFILE:-/tmp/flux-init.pid}"
+ FLUX_RESTART_MARKER="${FLUX_RESTART_MARKER:-/tmp/flux-restart-requested}"
+ 
++# The Wine variant runs the Windows server. Its command line carries the Unix path under some Wine
++# builds and the Z: path under others.
++FLUX_PLATFORM="${SERVER_PLATFORM:-linux}"
++FLUX_PLATFORM="${FLUX_PLATFORM,,}"
++if [ "${FLUX_PLATFORM}" = "windows" ]; then
++  FLUX_GAME_PROCESS="${FLUX_GAME_PROCESS:-^(Z:\\\\palworld\\\\Pal\\\\Binaries\\\\Win64\\\\|/palworld/Pal/Binaries/Win64/)PalServer-Win64-Shipping-Cmd\\.exe}"
++  FLUX_GAME_LAUNCHER="${FLUX_GAME_LAUNCHER:-/palworld/PalServer.exe}"
++fi
+ FLUX_GAME_PROCESS="${FLUX_GAME_PROCESS:-PalServer-Linux-Shipping}"
+ # Overridable so the tests can feed the parsers a fixture instead of the kernel.
+ FLUX_PROC_UDP="${FLUX_PROC_UDP:-/proc/net/udp}"
+@@ -411,7 +419,7 @@ flux_prune_crash_dumps() {
+   while IFS= read -r dir; do
+     [ -n "${dir}" ] || continue
+     rm -rf -- "${dir}" 2>/dev/null && removed=$((removed + 1))
+-  done < <(find "${FLUX_CRASH_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'crashinfo-*' \
++  done < <(find "${FLUX_CRASH_DIR}" -mindepth 1 -maxdepth 1 -type d \( -name 'crashinfo-*' -o -name 'UECC-Windows-*' \) \
+     -printf '%T@\t%p\n' 2>/dev/null | sort -rn | tail -n "+$((keep + 1))" | cut -f2-)
+ 
+   [ "${removed}" -gt 0 ] && flux_log "pruned ${removed} old crash dump(s) from ${FLUX_CRASH_DIR}, keeping the newest ${keep}"
+@@ -597,6 +605,8 @@ flux_enable_engine_log() {
+   local launcher="${1:-${FLUX_GAME_LAUNCHER}}" line tmp
+   [ "${FLUX_ENGINE_LOG,,}" = "true" ] || return 0
+   [ -f "${launcher}" ] || return 0
++  # A Windows executable has no launch line to patch.
++  case "${launcher}" in *.exe) return 0 ;; esac
+   # Only on the launch line, and only as its own argument: a bare "-log" would also
+   # be found inside something like --login, in a launcher we have never seen.
+   if grep -q 'PalServer-Linux-Shipping.* -log\([[:space:]]\|$\)' "${launcher}" 2>/dev/null; then
+@@ -702,7 +712,7 @@ flux_drop_stop_crash_dumps() {
+       removed=$((removed + 1))
+       flux_log "removed $(basename "${dir}"): written while we were stopping the server, so it is the abort our own /v1/api/stop causes and not a crash of this world"
+     fi
+-  done < <(find "${FLUX_CRASH_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'crashinfo-*' \
++  done < <(find "${FLUX_CRASH_DIR}" -mindepth 1 -maxdepth 1 -type d \( -name 'crashinfo-*' -o -name 'UECC-Windows-*' \) \
+     -printf '%T@\t%p\n' 2>/dev/null)
+ 
+   return 0
+@@ -1017,6 +1027,37 @@ flux_seed_ini_if_missing() {
+   return 0
+ }
+ 
++# --- Wine layout ------------------------------------------------------------
++# The Windows server reads Config/WindowsServer, while the dashboard, this library and every
++# existing world use Config/LinuxServer. One directory under both names: no copying. On Flux,
++# where the install never survives an image switch, going back to Linux finds them in place.
++# A persisted /palworld is different: the Linux image would rename GameUserSettings.ini away.
++FLUX_SAVED_DIR="${FLUX_SAVED_DIR:-/palworld/Pal/Saved}"
++flux_wine_layout() {
++  [ "${FLUX_PLATFORM}" = "windows" ] || return 0
++  local cfg="${FLUX_SAVED_DIR}/Config" own="${PUID:-1000}:${PGID:-1000}" win aside f twin
++  win="${cfg}/WindowsServer"
++  # A LinuxServer that is itself a link holds no data of its own, and would loop with ours.
++  [ -L "${cfg}/LinuxServer" ] && rm -f "${cfg}/LinuxServer"
++  mkdir -p "${cfg}/LinuxServer" "${FLUX_SAVED_DIR}/NativeMods"
++  if [ -d "${win}" ] && [ ! -L "${win}" ]; then
++    # Settings the Linux side does not have are kept; where both have a file, Linux wins,
++    # unless the Linux one is blank (the one byte PalWorldSettings.ini servers do exist).
++    for f in "${win}"/*.ini; do
++      twin="${cfg}/LinuxServer/${f##*/}"
++      [ -f "${f}" ] && [ -f "${twin}" ] && ! grep -q '[^[:space:]]' "${twin}" && rm -f "${twin}"
++    done
++    cp -an "${win}/." "${cfg}/LinuxServer/"
++    aside="${win}.before-link-$(date -u +%Y%m%d%H%M%S)"
++    mv "${win}" "${aside}"
++    flux_log "moved ${win} to ${aside}: the server now uses Config/LinuxServer"
++  fi
++  [ -L "${win}" ] && [ "$(readlink "${win}")" != "LinuxServer" ] && rm -f "${win}"
++  [ -L "${win}" ] || ln -s LinuxServer "${win}" || flux_log "WARN could not link ${win}; the server will not see its settings"
++  chown -h "${own}" "${FLUX_SAVED_DIR}" "${cfg}" "${cfg}/LinuxServer" "${FLUX_SAVED_DIR}/NativeMods" "${win}" 2>/dev/null
++  return 0
++}
++
+ # --- warning the players ---------------------------------------------------
+ # Best effort by design. In most of the states that get us here there is nobody
+ # left to warn: mode B has already dropped every player, and a stalled or

@@ -1,0 +1,3 @@
+# The patch must apply to the published scripts byte for byte (patch --fuzz=0):
+# a checkout that rewrites line endings would break the build.
+patches/*.patch -text

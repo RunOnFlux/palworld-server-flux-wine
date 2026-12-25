@@ -1,0 +1,186 @@
+name: Test, and rebuild on a new upstream release
+
+# Follows upstream's STABLE releases (vX.Y.Z) and nothing else. Upstream also
+# publishes :latest and :dev, which move whenever their main branch moves; a Flux
+# app pinned to a rolling tag gets its containers rebuilt onto unreleased code and
+# every customer's server restarted with it.
+#
+# Publishing :latest DOES reach running servers: FluxOS's image update service
+# checks every app's tag every six hours and soft-redeploys onto a new image, which
+# restarts the server. So a scheduled run or a push to main publishes only when there
+# is something to apply (.github/ci/needs-rebuild.sh): a new stable upstream release,
+# an urgent security update, the monthly package updates, or commits the published
+# image does not have that touch its inputs. A manual run always builds. And no run
+# pushes an image that is the published one again (.github/ci/publish-gate.sh).
+
+on:
+  schedule:
+    # Mondays, once a week (it used to be daily).
+    - cron: '0 6 * * 1'
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      force_version:
+        description: 'Upstream tag to build (e.g. v2.8.2). Blank = newest stable.'
+        required: false
+        default: ''
+      publish:
+        description: 'Push the image when it differs from the published one. false = build and compare only.'
+        type: boolean
+        required: false
+        default: true
+
+env:
+  IMAGE_NAME: runonflux/palworld-server-flux-wine
+  BASE_REPO: thijsvanloef/palworld-server-docker
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Shell syntax
+        run: for f in tests/*.sh .github/ci/*.sh; do bash -n "$f"; done
+
+      - name: Shellcheck
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -x tests/*.sh .github/ci/*.sh
+
+      # The same upstream release the build job would publish, not the Dockerfile's fallback.
+      - name: Which upstream release
+        id: release
+        env:
+          FORCE_VERSION: ${{ github.event.inputs.force_version }}
+          GITHUB_EVENT_NAME: workflow_dispatch
+        run: .github/ci/needs-rebuild.sh "${IMAGE_NAME}" "${BASE_REPO}"
+
+      - name: Image build and test
+        run: |
+          docker build --build-arg PALWORLD_VERSION="${{ steps.release.outputs.version }}" -t palworld-server-flux-wine:test .
+          ./tests/test-image.sh palworld-server-flux-wine:test
+
+  # Which upstream release, and is there anything to publish? Always yes for a manual run;
+  # for a scheduled run or a push, see .github/ci/needs-rebuild.sh.
+  check:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      fresh: ${{ steps.check.outputs.fresh }}
+      revision: ${{ steps.check.outputs.revision }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The check compares the published image's revision label with this history.
+          fetch-depth: 0
+
+      # The check pulls the whole published image.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: docker/setup-buildx-action@v3
+
+      - id: check
+        env:
+          FORCE_VERSION: ${{ github.event.inputs.force_version }}
+        run: .github/ci/needs-rebuild.sh "${IMAGE_NAME}" "${BASE_REPO}"
+
+  build:
+    needs: [test, check]
+    # A pull request gets the tests and nothing else: it must not publish. A scheduled run with
+    # nothing new stops at the check.
+    if: github.event_name != 'pull_request' && needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # A build-and-compare run (publish=false) needs no account.
+      - name: Login to Docker Hub
+        if: github.event.inputs.publish != 'false'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Built first and pushed only when it is a different image from the published one: a
+      # build that came entirely from the cache is the published image again, and pushing it
+      # would still give :latest a new digest - every server restarts for nothing (see
+      # .github/ci/publish-gate.sh). A build for package updates skips the cache, or it
+      # would replay the old package layer and apply nothing.
+      - name: Build
+        id: candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          provenance: false
+          no-cache: ${{ needs.check.outputs.fresh == 'true' }}
+          outputs: type=oci,dest=/tmp/candidate.tar
+          build-args: |
+            PALWORLD_VERSION=${{ needs.check.outputs.version }}
+            FLUX_IMAGE_VERSION=${{ needs.check.outputs.revision }}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/${{ env.BASE_REPO }}:${{ needs.check.outputs.version }}-wine
+            org.opencontainers.image.base.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.revision }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Same image as the published one?
+        id: gate
+        env:
+          METADATA: ${{ steps.candidate.outputs.metadata }}
+        run: |
+          config="$(jq -r '."containerimage.config.digest" // empty' <<<"${METADATA}")"
+          [ -n "${config}" ] || { echo "::error::the build reported no config digest"; exit 1; }
+          .github/ci/publish-gate.sh "${IMAGE_NAME}" "${config}"
+          echo "config=${config}" >>"${GITHUB_OUTPUT}"
+
+      # The same inputs again, now every layer from the cache the step above just wrote:
+      # the image pushed is the one the gate compared.
+      - name: Push
+        if: steps.gate.outputs.publish == 'true' && github.event.inputs.publish != 'false'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            PALWORLD_VERSION=${{ needs.check.outputs.version }}
+            FLUX_IMAGE_VERSION=${{ needs.check.outputs.revision }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ needs.check.outputs.revision }}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/${{ env.BASE_REPO }}:${{ needs.check.outputs.version }}-wine
+            org.opencontainers.image.base.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.revision }}
+          cache-from: type=gha
+
+      - name: Pushed what the gate compared
+        if: steps.gate.outputs.publish == 'true' && github.event.inputs.publish != 'false'
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          EXPECTED: ${{ steps.gate.outputs.config }}
+        run: |
+          pushed="$(jq -r '."containerimage.config.digest" // empty' <<<"${METADATA}")"
+          echo "compared ${EXPECTED}, pushed ${pushed}"
+          if [ "${pushed}" != "${EXPECTED}" ]; then
+            echo "::warning::the pushed image is not the one the gate compared (the cache did not cover the push build)"
+          fi
