@@ -40,5 +40,20 @@ check "the nightly restart is ours" /home/steam/server/flux-reboot.sh "$(in_imag
 check "the entrypoint is the supervisor" '["/home/steam/server/flux-entrypoint.sh"]' \
   "$(docker inspect -f '{{json .Config.Entrypoint}}' "${IMAGE}")"
 
+# The image is one layer copied from the build stage, so its configuration is written again in the
+# Dockerfile. Whatever the stage inherits from upstream has to be there, with the same value.
+stage="${IMAGE%%:*}:build-stage"
+docker build -q --target build --build-arg PALWORLD_VERSION="$(in_image 'echo "$FLUX_BASE_VERSION"')" \
+  -t "${stage}" "$(dirname "$0")/.." >/dev/null
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+inherited='.Config | {env: [.Env[] | select(test("^(MOD_ENABLED|MOD_ID_PALSCHEMA|FLUX_)") | not)] | sort, user: .User, dir: .WorkingDir, ports: .ExposedPorts, shell: .Shell}'
+config_of() { docker image inspect "$1" | jq -S ".[0] | ${inherited}"; }
+check "nothing upstream configures was lost in the one layer" "$(config_of "${stage}")" "$(config_of "${IMAGE}")"
+check "the health check is ours" '["CMD-SHELL","/home/steam/server/flux-guard.sh --check || exit 1"]' \
+  "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "${IMAGE}")"
+size="$(docker image inspect -f '{{.Size}}' "${IMAGE}")"
+check "the image stays under 3.5 GB (FluxOS counts it against the container)" yes \
+  "$([ "${size}" -lt 3500000000 ] && echo yes || echo "${size} bytes")"
+
 if [ "${failed}" -gt 0 ]; then echo "${failed} test(s) failed"; exit 1; fi
 echo "all image tests passed"

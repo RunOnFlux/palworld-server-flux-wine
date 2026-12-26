@@ -23,7 +23,7 @@ COPY patches/flux-scripts-wine.patch /work/
 RUN cd /work && patch -p1 --fuzz=0 --no-backup-if-mismatch < flux-scripts-wine.patch
 RUN grep -q 'flux_wine_layout() {' /work/scripts/flux-lib.sh && grep -q '^  flux_wine_layout$' /work/scripts/flux-entrypoint.sh
 
-FROM thijsvanloef/palworld-server-docker:${PALWORLD_VERSION}-wine
+FROM thijsvanloef/palworld-server-docker:${PALWORLD_VERSION}-wine AS build
 
 ARG PALWORLD_VERSION=v2.8.3
 ARG FLUX_IMAGE_VERSION=dev
@@ -84,10 +84,143 @@ RUN chmod 0755 /home/steam/server/flux-lib.sh \
     chmod 0644 /home/steam/server/PalWorldSettings.default.ini && \
     ln -sf /home/steam/server/flux-reboot.sh /home/steam/server/auto_reboot.sh
 
-# Mods are opt in: upstream defaults to on, which downloads an unpinned UE4SS on every new
-# container. PalSchema only comes from the Workshop, which needs a Steam account.
-ENV MOD_ENABLED=false \
-    MOD_ID_PALSCHEMA=none
+# One layer. The stages above replace upstream's Wine and its prefix, and every replaced file
+# stays counted in a layer underneath: 5.9 GB of layers for 2.7 GB of files. FluxOS adds the
+# layers to the game the server downloads into the container, and past 12.58 GB it redeploys and
+# then removes the app (12.17 GB were measured with mods on and none installed).
+# Copying a stage into an empty one keeps only the files, so the configuration is declared again
+# below. tests/test-image.sh compares it with the stage above: a new upstream release that changes
+# its ENV fails there instead of shipping without it.
+FROM scratch
+COPY --from=build / /
+
+ARG PALWORLD_VERSION=v2.8.3
+ARG FLUX_IMAGE_VERSION=dev
+
+# Upstream's values, with our PATH for Wine. Mods are opt in: upstream defaults to on, which
+# downloads an unpinned UE4SS on every new container, and PalSchema only comes from the
+# Workshop, which needs a Steam account.
+ENV PATH="/opt/wine-tkg/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    USER="steam" \
+    HOMEDIR="/home/steam" \
+    STEAMCMDDIR="/home/steam/steamcmd" \
+    HOME="/home/steam" \
+    SERVER_PLATFORM="Windows" \
+    PORT="" \
+    PUID="1000" \
+    PGID="1000" \
+    PLAYERS="" \
+    MULTITHREADING="false" \
+    COMMUNITY="false" \
+    PUBLIC_IP="" \
+    PUBLIC_PORT="" \
+    SERVER_PASSWORD="" \
+    SERVER_NAME="" \
+    ADMIN_PASSWORD="" \
+    UPDATE_ON_BOOT="true" \
+    SETUP_ONLY="false" \
+    RCON_ENABLED="false" \
+    RCON_PORT="25575" \
+    QUERY_PORT="27015" \
+    REST_API_ENABLED="true" \
+    REST_API_PORT="8212" \
+    TZ="UTC" \
+    SERVER_DESCRIPTION="" \
+    BACKUP_ENABLED="true" \
+    DELETE_OLD_BACKUPS="false" \
+    OLD_BACKUP_DAYS="30" \
+    BACKUP_CRON_EXPRESSION="0 0 * * *" \
+    AUTO_UPDATE_ENABLED="false" \
+    AUTO_UPDATE_CRON_EXPRESSION="0 * * * *" \
+    AUTO_UPDATE_WARN_MINUTES="30" \
+    AUTO_REBOOT_ENABLED="false" \
+    AUTO_REBOOT_WARN_MINUTES="5" \
+    AUTO_REBOOT_EVEN_IF_PLAYERS_ONLINE="false" \
+    AUTO_REBOOT_CRON_EXPRESSION="0 0 * * *" \
+    AUTO_PAUSE_ENABLED="false" \
+    AUTO_PAUSE_TIMEOUT_EST="180" \
+    AUTO_PAUSE_LOG="true" \
+    AUTO_PAUSE_DEBUG="false" \
+    AUTO_PAUSE_KNOCKD_IF="auto" \
+    DISCORD_SUPPRESS_NOTIFICATIONS="" \
+    DISCORD_WEBHOOK_URL="" \
+    DISCORD_CONNECT_TIMEOUT="30" \
+    DISCORD_MAX_TIMEOUT="30" \
+    DISCORD_PRE_UPDATE_BOOT_MESSAGE="Server is updating..." \
+    DISCORD_PRE_UPDATE_BOOT_MESSAGE_URL="" \
+    DISCORD_PRE_UPDATE_BOOT_MESSAGE_ENABLED="true" \
+    DISCORD_POST_UPDATE_BOOT_MESSAGE="Server update complete!" \
+    DISCORD_POST_UPDATE_BOOT_MESSAGE_URL="" \
+    DISCORD_POST_UPDATE_BOOT_MESSAGE_ENABLED="true" \
+    DISCORD_PRE_START_MESSAGE="Server has been started!" \
+    DISCORD_PRE_START_MESSAGE_URL="" \
+    DISCORD_PRE_START_MESSAGE_ENABLED="true" \
+    DISCORD_PRE_SHUTDOWN_MESSAGE="Server is shutting down..." \
+    DISCORD_PRE_SHUTDOWN_MESSAGE_URL="" \
+    DISCORD_PRE_SHUTDOWN_MESSAGE_ENABLED="true" \
+    DISCORD_POST_SHUTDOWN_MESSAGE="Server has been stopped!" \
+    DISCORD_POST_SHUTDOWN_MESSAGE_URL="" \
+    DISCORD_POST_SHUTDOWN_MESSAGE_ENABLED="true" \
+    DISCORD_PLAYER_JOIN_MESSAGE="player_name has joined Palworld!" \
+    DISCORD_PLAYER_JOIN_MESSAGE_URL="" \
+    DISCORD_PLAYER_JOIN_MESSAGE_ENABLED="true" \
+    DISCORD_PLAYER_LEAVE_MESSAGE="player_name has left Palworld." \
+    DISCORD_PLAYER_LEAVE_MESSAGE_URL="" \
+    DISCORD_PLAYER_LEAVE_MESSAGE_ENABLED="true" \
+    DISCORD_PRE_BACKUP_MESSAGE="Creating backup..." \
+    DISCORD_PRE_BACKUP_MESSAGE_URL="" \
+    DISCORD_PRE_BACKUP_MESSAGE_ENABLED="true" \
+    DISCORD_POST_BACKUP_MESSAGE="Backup created at file_path" \
+    DISCORD_POST_BACKUP_MESSAGE_URL="" \
+    DISCORD_POST_BACKUP_MESSAGE_ENABLED="true" \
+    DISCORD_PRE_BACKUP_DELETE_MESSAGE="Removing backups older than old_backup_days days" \
+    DISCORD_PRE_BACKUP_DELETE_MESSAGE_URL="" \
+    DISCORD_PRE_BACKUP_DELETE_MESSAGE_ENABLED="true" \
+    DISCORD_POST_BACKUP_DELETE_MESSAGE="Removed backups older than old_backup_days days" \
+    DISCORD_POST_BACKUP_DELETE_MESSAGE_URL="" \
+    DISCORD_POST_BACKUP_DELETE_MESSAGE_ENABLED="true" \
+    DISCORD_ERR_BACKUP_DELETE_MESSAGE="Unable to delete old backups, OLD_BACKUP_DAYS is not an integer. OLD_BACKUP_DAYS=old_backup_days" \
+    DISCORD_ERR_BACKUP_DELETE_MESSAGE_URL="" \
+    DISCORD_ERR_BACKUP_DELETE_MESSAGE_ENABLED="true" \
+    ENABLE_PLAYER_LOGGING="true" \
+    PLAYER_LOGGING_POLL_PERIOD="5" \
+    ARM64_DEVICE="generic" \
+    PALWORLD_ALLOW_NEGATIVE_DELTA_TIME="false" \
+    DISABLE_GENERATE_ENGINE="true" \
+    CROSSPLAY_PLATFORMS="(Steam,Xbox,PS5,Mac)" \
+    USE_DEPOT_DOWNLOADER="false" \
+    INSTALL_BETA_INSIDER="false" \
+    MOD_UPDATE_ON_BOOT="true" \
+    MOD_ENABLED="false" \
+    MOD_IDS="" \
+    MOD_URL_UE4SS="" \
+    MOD_ID_PALSCHEMA="none" \
+    MOD_USE_PALDEFENDER="false" \
+    MOD_URL_PALDEFENDER="https://github.com/Ultimeit/PalDefender/releases/latest/download/PalDefender.zip" \
+    MOD_DEBUG="false" \
+    LOG_FILTER_ENABLED="true" \
+    LOG_LEVEL="INFO" \
+    LOG_FORMAT_TYPE="default" \
+    BOX64_DYNAREC_STRONGMEM="1" \
+    BOX64_DYNAREC_BIGBLOCK="1" \
+    BOX64_DYNAREC_SAFEFLAGS="1" \
+    BOX64_DYNAREC_FASTROUND="1" \
+    BOX64_DYNAREC_FASTNAN="1" \
+    BOX64_DYNAREC_X87DOUBLE="0" \
+    WINEFSYNC="1" \
+    WINEESYNC="1"
+
+LABEL dockerhub="https://hub.docker.com/r/thijsvanloef/palworld-server-docker" \
+      github="https://github.com/thijsvanloef/palworld-server-docker" \
+      maintainer="thijs@loef.dev" \
+      name="thijsvanloef/palworld-server-docker" \
+      org.opencontainers.image.authors="Thijs van Loef" \
+      org.opencontainers.image.source="https://github.com/thijsvanloef/palworld-server-docker"
+
+USER root
+WORKDIR /home/steam/server
+EXPOSE 25575
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV FLUX_IMAGE_VERSION=${FLUX_IMAGE_VERSION} \
     FLUX_BASE_VERSION=${PALWORLD_VERSION}
