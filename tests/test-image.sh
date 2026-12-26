@@ -43,7 +43,9 @@ check "the entrypoint is the supervisor" '["/home/steam/server/flux-entrypoint.s
 # The image is one layer copied from the build stage, so its configuration is written again in the
 # Dockerfile. Whatever the stage inherits from upstream has to be there, with the same value.
 stage="${IMAGE%%:*}:build-stage"
-docker build -q --target build --build-arg PALWORLD_VERSION="$(in_image 'echo "$FLUX_BASE_VERSION"')" \
+# shellcheck disable=SC2016  # expanded inside the container
+base_version="$(in_image 'echo "$FLUX_BASE_VERSION"')"
+docker build -q --target build --build-arg PALWORLD_VERSION="${base_version}" \
   -t "${stage}" "$(dirname "$0")/.." >/dev/null
 # shellcheck disable=SC2016  # jq's variables, not the shell's
 inherited='.Config | {env: [.Env[] | select(test("^(MOD_ENABLED|MOD_ID_PALSCHEMA|FLUX_)") | not)] | sort, user: .User, dir: .WorkingDir, ports: .ExposedPorts, shell: .Shell}'
